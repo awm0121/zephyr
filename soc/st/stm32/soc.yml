@@ -62,6 +62,7 @@ family:
     - name: stm32f405xx
     - name: stm32f407xx
     - name: stm32f410rx
+    - name: stm32f411xc
     - name: stm32f411xe
     - name: stm32f412cx
     - name: stm32f412rx

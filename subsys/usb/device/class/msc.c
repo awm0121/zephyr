@@ -381,16 +381,37 @@ static void testUnitReady(void)
 		}
 	}
 
+	/* If disk is not ready, try to (re-)init — supports hot-plug. */
+	if (disk_access_status(disk_pdrv) != DISK_STATUS_OK) {
+		if (disk_access_init(disk_pdrv) == 0) {
+			/* Medium just appeared — refresh block count. */
+			disk_access_ioctl(disk_pdrv,
+					  DISK_IOCTL_GET_SECTOR_COUNT, &block_count);
+		}
+	}
+
+	if (disk_access_status(disk_pdrv) != DISK_STATUS_OK) {
+		csw.Status = CSW_FAILED;
+		sendCSW();
+		return;
+	}
+
 	csw.Status = CSW_PASSED;
 	sendCSW();
 }
 
 static bool requestSense(void)
 {
+	bool no_media = (disk_access_status(disk_pdrv) != DISK_STATUS_OK);
+
+	/* Sense Key 0x02 NOT READY / ASC 0x3A MEDIUM NOT PRESENT prompts the
+	 * host to retry TUR periodically, enabling hot-plug.
+	 * Fall back to 0x05 ILLEGAL REQUEST / 0x30 INCOMPATIBLE MEDIUM for any
+	 * other error (e.g. unformatted card). */
 	uint8_t request_sense[] = {
 		0x70,
 		0x00,
-		0x05,   /* Sense Key: illegal request */
+		(uint8_t)(no_media ? 0x02 : 0x05),
 		0x00,
 		0x00,
 		0x00,
@@ -400,8 +421,8 @@ static bool requestSense(void)
 		0x00,
 		0x00,
 		0x00,
-		0x30,
-		0x01,
+		(uint8_t)(no_media ? 0x3A : 0x30),
+		(uint8_t)(no_media ? 0x00 : 0x01),
 		0x00,
 		0x00,
 		0x00,
@@ -444,7 +465,8 @@ static bool readCapacity(void)
 {
 	static uint8_t capacity[8];
 
-	sys_put_be32(block_count - 1, &capacity[0]);
+	/* Guard against block_count == 0 (no card at boot, not yet hot-plugged). */
+	sys_put_be32(block_count > 0 ? block_count - 1 : 0, &capacity[0]);
 	sys_put_be32(BLOCK_SIZE, &capacity[4]);
 
 	return write(capacity, sizeof(capacity));
@@ -1022,33 +1044,34 @@ static int mass_storage_init(void)
 	uint32_t block_size = 0U;
 
 
-	if (disk_access_init(disk_pdrv) != 0) {
-		LOG_ERR("Storage init ERROR !!!! - Aborting USB init");
-		return 0;
-	}
-
-	if (disk_access_ioctl(disk_pdrv,
+	if (disk_access_init(disk_pdrv) == 0) {
+		if (disk_access_ioctl(disk_pdrv,
 				DISK_IOCTL_GET_SECTOR_COUNT, &block_count)) {
-		LOG_ERR("Unable to get sector count - Aborting USB init");
-		return 0;
-	}
+			LOG_ERR("Unable to get sector count - Aborting USB init");
+			return 0;
+		}
 
-	if (disk_access_ioctl(disk_pdrv,
+		if (disk_access_ioctl(disk_pdrv,
 				DISK_IOCTL_GET_SECTOR_SIZE, &block_size)) {
-		LOG_ERR("Unable to get sector size - Aborting USB init");
-		return 0;
+			LOG_ERR("Unable to get sector size - Aborting USB init");
+			return 0;
+		}
+
+		if (block_size != BLOCK_SIZE) {
+			LOG_ERR("Block Size reported by the storage side is "
+				"different from Mass Storage Class page Buffer - "
+				"Aborting");
+			return 0;
+		}
+
+		LOG_INF("Sect Count %u", block_count);
+		LOG_INF("Memory Size %llu", (uint64_t) block_count * BLOCK_SIZE);
+	} else {
+		/* No card at boot — start thread anyway; hot-plug handled in
+		 * testUnitReady() which retries disk_access_init() each TUR. */
+		LOG_WRN("Storage: no media at boot, hot-plug supported");
+		block_count = 0;
 	}
-
-	if (block_size != BLOCK_SIZE) {
-		LOG_ERR("Block Size reported by the storage side is "
-			"different from Mass Storage Class page Buffer - "
-			"Aborting");
-		return 0;
-	}
-
-
-	LOG_INF("Sect Count %u", block_count);
-	LOG_INF("Memory Size %llu", (uint64_t) block_count * BLOCK_SIZE);
 
 	msd_state_machine_reset();
 	msd_init();

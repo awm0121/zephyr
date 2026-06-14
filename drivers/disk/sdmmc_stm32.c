@@ -125,6 +125,10 @@ struct stm32_sdmmc_priv {
 	DMA_HandleTypeDef dma_tx_handle;
 	DMA_HandleTypeDef dma_rx_handle;
 #endif
+	/* True when DMA channels have been reserved by stm32_sdmmc_dma_init().
+	 * Lets access_init() release them if FatFS failed to mount after a
+	 * previous successful init (no CTRL_DEINIT between retries). */
+	bool dma_initialized;
 #endif /* STM32_SDMMC_USE_DMA */
 };
 
@@ -379,6 +383,17 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	bool dma_inited = false;
 	int err;
 
+#if STM32_SDMMC_USE_DMA
+	/* If a previous access_init() succeeded but the FatFS layer then failed
+	 * to mount (so CTRL_DEINIT / access_deinit() was never called), the DMA
+	 * channels are still reserved.  Release them before re-allocating to
+	 * avoid "dma stream busy" on every subsequent mount attempt. */
+	if (priv->dma_initialized) {
+		stm32_sdmmc_dma_deinit(priv);
+		priv->dma_initialized = false;
+	}
+#endif
+
 	err = stm32_sdmmc_pwr_on(priv);
 	if (err) {
 		return -EIO;
@@ -414,6 +429,7 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 		goto error;
 	}
 	dma_inited = true;
+	priv->dma_initialized = true;
 #endif
 
 	err = stm32_sdmmc_clock_enable(priv);
@@ -433,8 +449,17 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	 * call.  If HAL_SD_Init() runs with BusWide=4 while the card is in 1-bit
 	 * mode (after CMD0 reset), SD_FindSCR() reads SCR on 4 lines but the card
 	 * only drives DAT0, causing a data timeout (ErrorCode 0x8).  We always init
-	 * in 1-bit and let ConfigWideBusOperation switch to the desired width. */
+	 * in 1-bit and let ConfigWideBusOperation switch to the desired width.
+	 *
+	 * Also force hsd.State to RESET so HAL_SD_Init() always performs a full
+	 * re-initialisation.  When a DMA transfer is interrupted by card removal,
+	 * the error callback leaves hsd.State in a non-RESET state (ERROR/BUSY).
+	 * HAL_SD_Init() then skips MspInit and may not set State=READY on exit,
+	 * causing the next HAL_SD_ReadBlocks_DMA() to return HAL_ERROR immediately.
+	 * The DMA handles (hdmatx/hdmarx) set by stm32_sdmmc_dma_init() are
+	 * preserved because the STM32F4 HAL does not clear them on RESET entry. */
 	priv->hsd.Init.BusWide = SDMMC_BUS_WIDE_1B;
+	priv->hsd.State = HAL_SD_STATE_RESET;
 #ifdef CONFIG_SDMMC_STM32_EMMC
 	hal_ret = HAL_MMC_Init(&priv->hsd);
 #else
@@ -474,6 +499,7 @@ error:
 	 * "dma stream busy" because the streams were never freed on error. */
 	if (dma_inited) {
 		stm32_sdmmc_dma_deinit(priv);
+		priv->dma_initialized = false;
 	}
 #endif
 #if !defined(CONFIG_SDMMC_STM32_EMMC)
@@ -495,6 +521,7 @@ static int stm32_sdmmc_access_deinit(struct stm32_sdmmc_priv *priv)
 		LOG_ERR("DMA deinit failed");
 		return err;
 	}
+	priv->dma_initialized = false;
 #endif
 
 #if defined(CONFIG_SDMMC_STM32_EMMC)

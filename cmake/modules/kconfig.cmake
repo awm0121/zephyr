@@ -376,10 +376,13 @@ if(EXISTS ${DOTCONFIG} AND EXISTS ${merge_config_files_checksum_file})
     ${merge_config_files_checksum_file}
     merge_config_files_checksum_prev
     )
-  if(
-      ${merge_config_files_checksum}${merge_kconfig_checksum} STREQUAL
-      ${merge_config_files_checksum_prev}
-      )
+  # Strip to tolerate stray whitespace/newlines (e.g. if file was created
+  # by echo or manually). Use quotes in the comparison to handle empty
+  # files (0-byte checksum file from prior partial configure) without
+  # causing "if given arguments: ... STREQUAL" parse errors.
+  string(STRIP "${merge_config_files_checksum_prev}" merge_config_files_checksum_prev)
+  if("${merge_config_files_checksum}${merge_kconfig_checksum}" STREQUAL
+     "${merge_config_files_checksum_prev}")
     # Checksum is the same as before
     set(CREATE_NEW_DOTCONFIG 0)
   endif()

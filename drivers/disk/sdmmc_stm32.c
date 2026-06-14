@@ -349,6 +349,28 @@ static int stm32_sdmmc_dma_deinit(struct stm32_sdmmc_priv *priv)
 	struct sdmmc_dma_stream *dma_rx = &priv->dma_rx;
 	HAL_StatusTypeDef __maybe_unused hal_ret;
 
+	/* Abort any in-progress SD transfer before deinitialising the DMA
+	 * streams.  When an I/O error interrupts a DMA transfer the SDIO error
+	 * IRQ calls HAL_DMA_Abort_IT() (non-blocking).  If the abort has not
+	 * completed by the time we reach here, HAL_DMA_DeInit() will time out
+	 * polling for EN=0 and trigger the assertion below.
+	 *
+	 * Fix:
+	 *   1. HAL_SD_Abort() sends CMD12 (STOP_TRANSMISSION) and, if the SD
+	 *      context still has DMA flags, clears the SDIO DMAEN bit and calls
+	 *      HAL_DMA_Abort() on both handles.
+	 *   2. We also call HAL_DMA_Abort() directly on each handle so that EN
+	 *      is cleared even when hsd->Context was already zeroed by the IRQ.
+	 *      Once SDIO stops sourcing data the FIFO drains and EN clears fast.
+	 */
+#if !defined(CONFIG_SDMMC_STM32_EMMC)
+	(void)HAL_SD_Abort(&priv->hsd);
+#else
+	(void)HAL_MMC_Abort(&priv->hsd);
+#endif
+	(void)HAL_DMA_Abort(&priv->dma_tx_handle);
+	(void)HAL_DMA_Abort(&priv->dma_rx_handle);
+
 	ret = dma_stop(dma_tx->dev, dma_tx->channel);
 	__ASSERT(ret == 0, "TX DMA channel index corrupted");
 	hal_ret = HAL_DMA_DeInit(&priv->dma_tx_handle);

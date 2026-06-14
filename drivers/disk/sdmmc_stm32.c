@@ -376,6 +376,7 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	const struct device *dev = disk->dev;
 	struct stm32_sdmmc_priv *priv = dev->data;
 	HAL_StatusTypeDef hal_ret;
+	bool dma_inited = false;
 	int err;
 
 	err = stm32_sdmmc_pwr_on(priv);
@@ -412,6 +413,7 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 		LOG_ERR("DMA init failed");
 		goto error;
 	}
+	dma_inited = true;
 #endif
 
 	err = stm32_sdmmc_clock_enable(priv);
@@ -426,6 +428,13 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 		goto error;
 	}
 
+	/* Force 1-bit bus width for the HAL init sequence.  hsd.Init.BusWide
+	 * retains the 4-bit value from a previous successful ConfigWideBusOperation
+	 * call.  If HAL_SD_Init() runs with BusWide=4 while the card is in 1-bit
+	 * mode (after CMD0 reset), SD_FindSCR() reads SCR on 4 lines but the card
+	 * only drives DAT0, causing a data timeout (ErrorCode 0x8).  We always init
+	 * in 1-bit and let ConfigWideBusOperation switch to the desired width. */
+	priv->hsd.Init.BusWide = SDMMC_BUS_WIDE_1B;
 #ifdef CONFIG_SDMMC_STM32_EMMC
 	hal_ret = HAL_MMC_Init(&priv->hsd);
 #else
@@ -459,6 +468,14 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	priv->status = DISK_STATUS_OK;
 	return 0;
 error:
+#if STM32_SDMMC_USE_DMA
+	/* Release DMA streams that were reserved by stm32_sdmmc_dma_init().
+	 * Without this, the next mount attempt fails immediately with
+	 * "dma stream busy" because the streams were never freed on error. */
+	if (dma_inited) {
+		stm32_sdmmc_dma_deinit(priv);
+	}
+#endif
 #if !defined(CONFIG_SDMMC_STM32_EMMC)
 	stm32_sdmmc_card_detect_uninit(priv);
 #endif /* !CONFIG_SDMMC_STM32_EMMC */

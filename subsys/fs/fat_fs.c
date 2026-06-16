@@ -495,11 +495,15 @@ static int fatfs_unmount(struct fs_mount_t *mountp)
 		return translate_error(res);
 	}
 
-	/* Make direct disk IOCTL call to deinit disk */
+	/* Make direct disk IOCTL call to deinit disk.
+	 * Ignore failure here: if the card was physically removed before unmount
+	 * (e.g. hot-removal during a write), the IOCTL cannot complete, but
+	 * f_mount(NULL,...) above already cleaned up all FatFS state.  Returning
+	 * an error would leave the mount point stranded in Zephyr's fs_mnt_list,
+	 * blocking every subsequent fs_mount() with -EBUSY. */
 	disk_res = disk_ioctl(((FATFS *)mountp->fs_data)->pdrv, CTRL_POWER, &param);
 	if (disk_res != RES_OK) {
-		LOG_ERR("Could not power off disk (%d)", disk_res);
-		return translate_disk_error(disk_res);
+		LOG_WRN("Could not power off disk (%d) — card may be absent", disk_res);
 	}
 
 	return 0;

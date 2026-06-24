@@ -477,6 +477,13 @@ static int fatfs_mount(struct fs_mount_t *mountp)
 
 	if (res == FR_OK) {
 		mountp->flags |= FS_MOUNT_FLAG_USE_DISK_ACCESS;
+	} else {
+		/* f_mount() called disk_initialize() which incremented the disk
+		 * refcnt. Decrement it now so the next mount attempt re-runs
+		 * access_init() and reinitializes the HAL state machine. */
+		printk("[FATFS] mount fail res=%d\n", (int)res);
+		uint8_t param = DISK_IOCTL_POWER_OFF;
+		(void)disk_ioctl(((FATFS *)mountp->fs_data)->pdrv, CTRL_POWER, &param);
 	}
 
 	return translate_error(res);

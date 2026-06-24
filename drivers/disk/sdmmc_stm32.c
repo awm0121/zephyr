@@ -416,6 +416,14 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	}
 #endif
 
+	/* Drain any stale completion/error token left by a late HAL callback
+	 * after an aborted DMA transfer (card removal mid-transfer) or an early
+	 * HAL_SD_ReadBlocks_DMA() error return. Without this, the next
+	 * access_read() takes the semaphore immediately before DMA fills the
+	 * buffer, causing FatFS to parse garbage on every mount after re-insertion
+	 * and making the device permanently stuck in the mount-retry loop. */
+	k_sem_reset(&priv->sync);
+
 	err = stm32_sdmmc_pwr_on(priv);
 	if (err) {
 		return -EIO;
@@ -447,7 +455,6 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 #if STM32_SDMMC_USE_DMA
 	err = stm32_sdmmc_dma_init(priv);
 	if (err) {
-		LOG_ERR("DMA init failed");
 		goto error;
 	}
 	dma_inited = true;
@@ -456,13 +463,11 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 
 	err = stm32_sdmmc_clock_enable(priv);
 	if (err) {
-		LOG_ERR("failed to init clocks");
 		goto error;
 	}
 
 	err = reset_line_toggle_dt(&priv->reset);
 	if (err) {
-		LOG_ERR("failed to reset peripheral");
 		goto error;
 	}
 
@@ -488,10 +493,19 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 	hal_ret = HAL_SD_Init(&priv->hsd);
 #endif
 	if (hal_ret != HAL_OK) {
-		LOG_ERR("failed to init stm32_sdmmc (ErrorCode 0x%X)", priv->hsd.ErrorCode);
 		err = -EIO;
 		goto error;
 	}
+
+	/* HAL_SD_Init() processes CMD0/CMD8/ACMD41/CMD2/CMD3/CMD7 via the SDIO
+	 * IRQ path.  If a stale NVIC-pending SDIO interrupt fires during init it
+	 * can trigger an RxCplt/ErrorCallback that gives priv->sync (count→1).
+	 * The k_sem_reset() above (before dma_init) cannot catch tokens created
+	 * during init itself.  Drain here so the first access_read() does not
+	 * take the semaphore before DMA has filled the buffer, which would make
+	 * FatFS parse garbage and leave the driver permanently stuck in the
+	 * mount-retry loop after a card hot-swap. */
+	k_sem_reset(&priv->sync);
 
 	if (SDMMC_BUS_WIDTH != SDMMC_BUS_WIDE_1B) {
 		priv->hsd.Init.BusWide = SDMMC_BUS_WIDTH;
@@ -501,8 +515,6 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 		hal_ret = HAL_SD_ConfigWideBusOperation(&priv->hsd, priv->hsd.Init.BusWide);
 #endif
 		if (hal_ret != HAL_OK) {
-			LOG_ERR("failed to configure wide bus operation (ErrorCode 0x%X)",
-				priv->hsd.ErrorCode);
 			err = -EIO;
 			goto error;
 		}
@@ -513,8 +525,11 @@ static int stm32_sdmmc_access_init(struct disk_info *disk)
 #endif
 
 	priv->status = DISK_STATUS_OK;
+	printk("[SD] init OK\n");
 	return 0;
 error:
+	printk("[SD] init FAIL err=%d ec=0x%lX\n", err,
+	       (unsigned long)priv->hsd.ErrorCode);
 #if STM32_SDMMC_USE_DMA
 	/* Release DMA streams that were reserved by stm32_sdmmc_dma_init().
 	 * Without this, the next mount attempt fails immediately with
@@ -562,6 +577,9 @@ static int stm32_sdmmc_access_deinit(struct stm32_sdmmc_priv *priv)
 #endif
 	stm32_sdmmc_pwr_off(priv);
 
+	/* Reset the sync semaphore so access_init() on the next mount starts
+	 * with a clean slate even if a late callback fires after deinit. */
+	k_sem_reset(&priv->sync);
 	priv->status = DISK_STATUS_UNINIT;
 	return 0;
 }
@@ -643,6 +661,20 @@ static int stm32_sdmmc_access_read(struct disk_info *disk, uint8_t *data_buf,
 
 	err = stm32_sdmmc_read_blocks(&priv->hsd, data_buf, start_sector, num_sector);
 	if (err != 0) {
+		printk("[SD] read_blocks fail state=%d ec=0x%lX\n",
+		       (int)priv->hsd.State, (unsigned long)priv->hsd.ErrorCode);
+		/* HAL_SD_ReadBlocks_DMA() leaves the RX DMA handle BUSY/LOCKED
+		 * when it returns an error after the DMA was already started.
+		 * Abort it immediately before the reinit below. */
+		(void)HAL_DMA_Abort(&priv->dma_rx_handle);
+		/* Perform a full SD reinitialisation.  USB MSC holds a permanent
+		 * disk refcnt (set via disk_access_init() at boot), so
+		 * disk_access_ioctl(CTRL_INIT) never reaches access_init() —
+		 * it just increments the counter and returns success.  Without
+		 * an explicit reinit here the card stays in IDLE state after a
+		 * hot-swap and every CMD17/18 times out with ec=0x4 on all 5
+		 * retry attempts. */
+		(void)stm32_sdmmc_access_init(disk);
 		goto end;
 	}
 
